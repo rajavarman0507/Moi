@@ -1,108 +1,158 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import sketchWords from "@/data/sketchWords.json";
 import { SketchAndGuessState } from "@/lib/gameSchemas";
+import { getOtherPlayerUid, getSortedPlayerUids } from "@/lib/gameLogic";
+import { isOfflineOrNetworkError, OFFLINE_MOVE_ERROR, subscribeToGameDoc } from "@/lib/gameFirestore";
 import CanvasBoard from "@/components/CanvasBoard";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { Pencil, Send, Sparkles, CheckCircle2, ArrowLeft, RefreshCw } from "lucide-react";
 import Link from "next/link";
 
+// Note: Trust-based model — secretWord is stored in the shared couple game doc rather than a drawer-only subdocument.
 export default function SketchAndGuessPage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
   const [gameState, setGameState] = useState<SketchAndGuessState | null>(null);
   const [guessInput, setGuessInput] = useState<string>("");
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const versionRef = useRef<number>(0);
 
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
 
-  const partnerUid = couple?.userIds.find((id) => id !== user?.uid);
+  const coupleId = couple?.id;
+  const userUid = user?.uid;
+  const partnerUid = couple?.userIds.find((id) => id !== userUid);
+  const { player1Uid, player2Uid } = getSortedPlayerUids(couple?.userIds, userUid, partnerUid);
 
   useEffect(() => {
-    if (!couple?.id || !user?.uid || !partnerUid) return;
+    if (!coupleId || !userUid || !player1Uid || !player2Uid) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "sketchAndGuess");
-    const unsubscribe = onSnapshot(gameDocRef, (snap) => {
-      if (snap.exists()) {
-        setGameState(snap.data() as SketchAndGuessState);
-      } else {
-        const initialWord = sketchWords[0];
-        const initialState: SketchAndGuessState = {
-          drawerUid: user.uid,
-          guesserUid: partnerUid,
-          secretWord: initialWord,
-          wordIndex: 0,
-          guesses: [],
-          isSolved: false,
-          score: 0,
-        };
-        setDoc(gameDocRef, { ...initialState, updatedAt: serverTimestamp() });
-        setGameState(initialState);
-      }
-    });
+    const gameDocRef = doc(db, "couples", coupleId, "games", "sketchAndGuess");
+    const unsubscribe = subscribeToGameDoc<SketchAndGuessState>(
+      gameDocRef,
+      versionRef,
+      () => ({
+        drawerUid: player1Uid,
+        guesserUid: player2Uid,
+        secretWord: sketchWords[0],
+        wordIndex: 0,
+        guesses: [],
+        isSolved: false,
+        score: 0,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setGameState(data);
+      },
+      setErrorMsg
+    );
 
     return () => unsubscribe();
-  }, [couple, user, partnerUid]);
+  }, [coupleId, userUid, player1Uid, player2Uid]);
 
-  const isDrawer = Boolean(user?.uid && gameState?.drawerUid === user.uid);
+  const isDrawer = Boolean(userUid && gameState?.drawerUid === userUid);
 
   const handleSendGuess = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!couple?.id || !user?.uid || !gameState || isDrawer || !guessInput.trim() || gameState.isSolved) return;
+    if (!coupleId || !userUid || !gameState || isDrawer || !guessInput.trim() || gameState.isSolved || isSubmitting) return;
 
     const cleanInput = guessInput.trim();
-    const isCorrect = cleanInput.toLowerCase() === gameState.secretWord.toLowerCase();
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "sketchAndGuess");
 
-    const newGuesses = [
-      ...gameState.guesses,
-      {
-        userId: user.uid,
-        text: cleanInput,
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        isCorrect,
-      },
-    ];
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as SketchAndGuessState;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "sketchAndGuess");
-    await setDoc(gameDocRef, {
-      ...gameState,
-      guesses: newGuesses,
-      isSolved: isCorrect,
-      score: isCorrect ? gameState.score + 1 : gameState.score,
-      updatedAt: serverTimestamp(),
-    });
+        if (data.drawerUid === userUid || data.isSolved) return;
 
-    setGuessInput("");
+        const isCorrect = cleanInput.toLowerCase() === data.secretWord.toLowerCase();
+        const newGuesses = [
+          ...(data.guesses || []),
+          {
+            userId: userUid,
+            text: cleanInput,
+            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            isCorrect,
+          },
+        ];
+
+        tx.set(gameDocRef, {
+          ...data,
+          guesses: newGuesses,
+          isSolved: isCorrect,
+          score: isCorrect ? (data.score || 0) + 1 : data.score || 0,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      setGuessInput("");
+    } catch (err) {
+      console.error("SketchAndGuess handleSendGuess error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not send guess, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleNextRound = async () => {
-    if (!couple?.id || !gameState || !user?.uid || !partnerUid) return;
+    if (!coupleId || !gameState || !player1Uid || !player2Uid || isSubmitting) return;
 
-    // Clear Firestore strokes document
-    const strokesDocRef = doc(db, "couples", couple.id, "sketchStrokes", "current");
-    await setDoc(strokesDocRef, { points: [], updatedAt: serverTimestamp() });
+    const expectedVersion = gameState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "sketchAndGuess");
+    const strokesDocRef = doc(db, "couples", coupleId, "sketchStrokes", "current");
 
-    const nextIndex = (gameState.wordIndex + 1) % sketchWords.length;
-    const nextWord = sketchWords[nextIndex];
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as SketchAndGuessState;
 
-    // Swap drawer and guesser roles
-    const newDrawer = gameState.drawerUid === user.uid ? partnerUid : user.uid;
-    const newGuesser = newDrawer === user.uid ? partnerUid : user.uid;
+        // Idempotent guard if both players tap Next Round simultaneously.
+        if ((data.version ?? 0) !== expectedVersion) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "sketchAndGuess");
-    await setDoc(gameDocRef, {
-      drawerUid: newDrawer,
-      guesserUid: newGuesser,
-      secretWord: nextWord,
-      wordIndex: nextIndex,
-      guesses: [],
-      isSolved: false,
-      score: gameState.score,
-      updatedAt: serverTimestamp(),
-    });
+        const nextIndex = (data.wordIndex + 1) % sketchWords.length;
+        const nextWord = sketchWords[nextIndex];
+        const newDrawer = getOtherPlayerUid(data.drawerUid, player1Uid, player2Uid);
+        const newGuesser = getOtherPlayerUid(newDrawer, player1Uid, player2Uid);
+
+        tx.set(gameDocRef, {
+          drawerUid: newDrawer,
+          guesserUid: newGuesser,
+          secretWord: nextWord,
+          wordIndex: nextIndex,
+          guesses: [],
+          isSolved: false,
+          score: data.score || 0,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.set(strokesDocRef, {
+          points: [],
+          wordIndex: nextIndex,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("SketchAndGuess handleNextRound error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not start next round, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -151,18 +201,25 @@ export default function SketchAndGuessPage() {
 
           <button
             onClick={handleNextRound}
-            className="px-4 py-2 rounded-xl bg-wine-950/80 hover:bg-wine-900 border border-rose-500/30 text-xs font-bold text-rose-300 flex items-center space-x-1.5"
+            disabled={isSubmitting}
+            className="px-4 py-2 rounded-xl bg-wine-950/80 hover:bg-wine-900 border border-rose-500/30 text-xs font-bold text-rose-300 flex items-center space-x-1.5 disabled:opacity-50"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Next Round</span>
           </button>
         </div>
 
+        {errorMsg && (
+          <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200 text-center">
+            {errorMsg}
+          </div>
+        )}
+
         {/* Canvas & Live Guess Chat Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Canvas Area */}
           <div className="lg:col-span-2 space-y-4">
-            <CanvasBoard coupleId={couple.id} isDrawer={isDrawer} />
+            <CanvasBoard coupleId={couple.id} isDrawer={isDrawer} wordIndex={gameState?.wordIndex ?? 0} />
           </div>
 
           {/* Guesses Panel */}
@@ -200,7 +257,8 @@ export default function SketchAndGuessPage() {
                 <p className="text-xs font-extrabold text-emerald-200">Correct! The word was "{gameState.secretWord}"!</p>
                 <button
                   onClick={handleNextRound}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold w-full transition-colors"
+                  disabled={isSubmitting}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold w-full transition-colors disabled:opacity-50"
                 >
                   Swap Roles for Next Round! 🎨
                 </button>
@@ -210,15 +268,17 @@ export default function SketchAndGuessPage() {
                 <input
                   type="text"
                   required
+                  disabled={isSubmitting}
                   value={guessInput}
                   onChange={(e) => setGuessInput(e.target.value)}
                   placeholder="Type your guess here..."
-                  className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-[#1B0710] border border-rose-500/40 text-white font-semibold text-xs placeholder:text-rose-300/50 focus:border-rose-400 focus:outline-none focus:ring-1 focus:ring-rose-400 shadow-inner"
+                  className="w-full pl-4 pr-11 py-3.5 rounded-2xl bg-[#1B0710] border border-rose-500/40 text-white font-semibold text-xs placeholder:text-rose-300/50 focus:border-rose-400 focus:outline-none focus:ring-1 focus:ring-rose-400 shadow-inner disabled:opacity-60"
                   style={{ color: "#FFFFFF", backgroundColor: "#1B0710" }}
                 />
                 <button
                   type="submit"
-                  className="absolute right-2 top-2 p-2 rounded-xl bg-gradient-to-r from-rose-600 to-wine-700 text-white hover:from-rose-500 hover:to-wine-600 transition-all shadow-glow"
+                  disabled={isSubmitting}
+                  className="absolute right-2 top-2 p-2 rounded-xl bg-gradient-to-r from-rose-600 to-wine-700 text-white hover:from-rose-500 hover:to-wine-600 transition-all shadow-glow disabled:opacity-50"
                 >
                   <Send className="w-3.5 h-3.5" />
                 </button>

@@ -1,11 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import truthOrDareData from "@/data/truthOrDare.json";
 import { TruthOrDareState } from "@/lib/gameSchemas";
+import { getOtherPlayerUid, getSortedPlayerUids } from "@/lib/gameLogic";
+import { isOfflineOrNetworkError, OFFLINE_MOVE_ERROR, subscribeToGameDoc } from "@/lib/gameFirestore";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { Flame, Sparkles, CheckCircle2, ArrowLeft, RefreshCw } from "lucide-react";
 import Link from "next/link";
@@ -13,72 +15,114 @@ import Link from "next/link";
 export default function TruthOrDarePage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
   const [gameState, setGameState] = useState<TruthOrDareState | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const versionRef = useRef<number>(0);
 
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
 
-  const partnerUid = couple?.userIds.find((id) => id !== user?.uid);
+  const coupleId = couple?.id;
+  const userUid = user?.uid;
+  const partnerUid = couple?.userIds.find((id) => id !== userUid);
+  const { player1Uid, player2Uid } = getSortedPlayerUids(couple?.userIds, userUid, partnerUid);
 
   useEffect(() => {
-    if (!couple?.id || !user?.uid) return;
+    if (!coupleId || !userUid || !player1Uid) return;
 
-    const sortedUids = couple?.userIds ? [...couple.userIds].sort() : [];
-    const player1Uid = sortedUids[0] || user.uid;
-
-    const gameDocRef = doc(db, "couples", couple.id, "games", "truthOrDare");
-    const unsubscribe = onSnapshot(
+    const gameDocRef = doc(db, "couples", coupleId, "games", "truthOrDare");
+    const unsubscribe = subscribeToGameDoc<TruthOrDareState>(
       gameDocRef,
-      (snap) => {
-        if (snap.exists()) {
-          setGameState(snap.data() as TruthOrDareState);
-        } else {
-          const initialState: TruthOrDareState = {
-            currentTurnUid: player1Uid,
-            choice: null,
-            cardText: null,
-            cardIndex: 0,
-            completedTurns: 0,
-          };
-          setDoc(gameDocRef, { ...initialState, updatedAt: serverTimestamp() }).catch((err) => console.error(err));
-          setGameState(initialState);
-        }
+      versionRef,
+      () => ({
+        currentTurnUid: player1Uid,
+        choice: null,
+        cardText: null,
+        cardIndex: 0,
+        completedTurns: 0,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setGameState(data);
       },
-      (err) => console.error("TruthOrDare onSnapshot error:", err)
+      setErrorMsg
     );
 
     return () => unsubscribe();
-  }, [couple, user]);
+  }, [coupleId, userUid, player1Uid]);
 
-  const isMyTurn = Boolean(user?.uid && gameState?.currentTurnUid === user.uid);
+  const isMyTurn = Boolean(userUid && gameState?.currentTurnUid === userUid);
   const activeTurnName = isMyTurn ? myName : partnerName;
 
   const handleChoose = async (choice: "truth" | "dare") => {
-    if (!couple?.id || !gameState || !isMyTurn || gameState.choice) return;
+    if (!coupleId || !userUid || !gameState || !isMyTurn || gameState.choice || isSubmitting) return;
 
-    const list = choice === "truth" ? truthOrDareData.truths : truthOrDareData.dares;
-    const drawnText = list[gameState.cardIndex % list.length];
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "truthOrDare");
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "truthOrDare");
-    await setDoc(gameDocRef, {
-      ...gameState,
-      choice,
-      cardText: drawnText,
-      updatedAt: serverTimestamp(),
-    });
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as TruthOrDareState;
+
+        if (data.currentTurnUid !== userUid || data.choice) return;
+
+        const list = choice === "truth" ? truthOrDareData.truths : truthOrDareData.dares;
+        const drawnText = list[data.cardIndex % list.length];
+
+        tx.set(gameDocRef, {
+          ...data,
+          choice,
+          cardText: drawnText,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("TruthOrDare handleChoose error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not draw card, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleCompleteTurn = async () => {
-    if (!couple?.id || !gameState || !partnerUid) return;
+    if (!coupleId || !userUid || !gameState || !isMyTurn || !gameState.choice || !player1Uid || !player2Uid || isSubmitting) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "truthOrDare");
-    await setDoc(gameDocRef, {
-      currentTurnUid: partnerUid,
-      choice: null,
-      cardText: null,
-      cardIndex: gameState.cardIndex + 1,
-      completedTurns: gameState.completedTurns + 1,
-      updatedAt: serverTimestamp(),
-    });
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "truthOrDare");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as TruthOrDareState;
+
+        // Only the active turn player can complete and pass the turn.
+        if (data.currentTurnUid !== userUid || !data.choice) return;
+
+        const nextTurnUid = getOtherPlayerUid(data.currentTurnUid, player1Uid, player2Uid);
+
+        tx.set(gameDocRef, {
+          currentTurnUid: nextTurnUid,
+          choice: null,
+          cardText: null,
+          cardIndex: data.cardIndex + 1,
+          completedTurns: data.completedTurns + 1,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("TruthOrDare handleCompleteTurn error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not complete turn, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -134,7 +178,7 @@ export default function TruthOrDarePage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <button
                   onClick={() => handleChoose("truth")}
-                  disabled={!isMyTurn}
+                  disabled={!isMyTurn || isSubmitting}
                   className="p-6 rounded-3xl border border-rose-400/40 bg-gradient-to-tr from-rose-700 to-wine-800 text-white font-extrabold text-lg hover:scale-105 transition-all shadow-glow disabled:opacity-50"
                 >
                   📖 TRUTH
@@ -142,7 +186,7 @@ export default function TruthOrDarePage() {
 
                 <button
                   onClick={() => handleChoose("dare")}
-                  disabled={!isMyTurn}
+                  disabled={!isMyTurn || isSubmitting}
                   className="p-6 rounded-3xl border border-amber-400/40 bg-gradient-to-tr from-amber-600 to-wine-800 text-white font-extrabold text-lg hover:scale-105 transition-all shadow-glow disabled:opacity-50"
                 >
                   🔥 DARE
@@ -164,11 +208,18 @@ export default function TruthOrDarePage() {
 
               <button
                 onClick={handleCompleteTurn}
-                className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3.5 px-8 font-bold"
+                disabled={!isMyTurn || isSubmitting}
+                className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3.5 px-8 font-bold disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Done! Pass Turn to {isMyTurn ? partnerName : myName}</span>
               </button>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200">
+              {errorMsg}
             </div>
           )}
         </div>

@@ -1,97 +1,147 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import quizQuestions from "@/data/compatibilityQuiz.json";
 import { CompatibilityQuizState } from "@/lib/gameSchemas";
+import { computeQuizCompatibilityScore } from "@/lib/gameLogic";
+import { isOfflineOrNetworkError, OFFLINE_MOVE_ERROR, subscribeToGameDoc } from "@/lib/gameFirestore";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { CheckSquare, Sparkles, CheckCircle2, ArrowLeft, RefreshCw, Heart } from "lucide-react";
 import Link from "next/link";
 
+// Note: Trust-based model — answers are stored in the shared couple game doc rather than private per-player subdocuments.
 export default function CompatibilityQuizPage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
   const [gameState, setGameState] = useState<CompatibilityQuizState | null>(null);
   const [currentQIndex, setCurrentQIndex] = useState<number>(0);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const versionRef = useRef<number>(0);
 
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
+  const coupleId = couple?.id;
+  const userUid = user?.uid;
+  const partnerUid = couple?.userIds.find((id) => id !== userUid);
 
   useEffect(() => {
-    if (!couple?.id || !user?.uid) return;
+    if (!coupleId || !userUid) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "compatibilityQuiz");
-    const unsubscribe = onSnapshot(gameDocRef, (snap) => {
-      if (snap.exists()) {
-        setGameState(snap.data() as CompatibilityQuizState);
-      } else {
-        const initialState: CompatibilityQuizState = {
-          answers: {},
-          completed: {},
-          compatibilityScore: null,
-        };
-        setDoc(gameDocRef, { ...initialState, updatedAt: serverTimestamp() });
-        setGameState(initialState);
-      }
-    });
+    const gameDocRef = doc(db, "couples", coupleId, "games", "compatibilityQuiz");
+    const unsubscribe = subscribeToGameDoc<CompatibilityQuizState>(
+      gameDocRef,
+      versionRef,
+      () => ({
+        answers: {},
+        completed: {},
+        compatibilityScore: null,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setGameState(data);
+      },
+      setErrorMsg
+    );
 
     return () => unsubscribe();
-  }, [couple, user]);
+  }, [coupleId, userUid]);
 
-  const partnerUid = couple?.userIds.find((id) => id !== user?.uid);
-
-  const myAnswers = user?.uid && gameState?.answers ? gameState.answers[user.uid] || {} : {};
-  const isMyFinished = user?.uid && gameState?.completed ? Boolean(gameState.completed[user.uid]) : false;
+  const myAnswers = userUid && gameState?.answers ? gameState.answers[userUid] || {} : {};
+  const isMyFinished = userUid && gameState?.completed ? Boolean(gameState.completed[userUid]) : false;
   const isPartnerFinished = partnerUid && gameState?.completed ? Boolean(gameState.completed[partnerUid]) : false;
   const bothFinished = isMyFinished && isPartnerFinished;
 
   const handleSelectOption = async (questionId: number, optionIndex: number) => {
-    if (!couple?.id || !user?.uid || !gameState || isMyFinished) return;
+    if (!coupleId || !userUid || !gameState || isMyFinished || isSubmitting) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "compatibilityQuiz");
-    const updatedMyAnswers = { ...myAnswers, [questionId]: optionIndex };
-    const newAnswers = { ...gameState.answers, [user.uid]: updatedMyAnswers };
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "compatibilityQuiz");
+    let finishedNow = false;
 
-    const isNowFinished = Object.keys(updatedMyAnswers).length >= quizQuestions.length;
-    const newCompleted = { ...gameState.completed, [user.uid]: isNowFinished };
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as CompatibilityQuizState;
 
-    let score: number | null = gameState.compatibilityScore;
-    const isPartnerDone = partnerUid && newCompleted[partnerUid];
+        if (data.completed?.[userUid]) return;
 
-    if (isNowFinished && isPartnerDone && partnerUid) {
-      const partnerAns = newAnswers[partnerUid] || {};
-      let matchCount = 0;
-      quizQuestions.forEach((q) => {
-        if (updatedMyAnswers[q.id] === partnerAns[q.id]) {
-          matchCount += 1;
+        const currentMyAnswers = data.answers?.[userUid] || {};
+        const updatedMyAnswers = { ...currentMyAnswers, [questionId]: optionIndex };
+        const newAnswers = { ...(data.answers || {}), [userUid]: updatedMyAnswers };
+
+        const isNowFinished = Object.keys(updatedMyAnswers).length >= quizQuestions.length;
+        finishedNow = isNowFinished;
+        const newCompleted = { ...(data.completed || {}), [userUid]: isNowFinished };
+
+        let score: number | null = data.compatibilityScore ?? null;
+        const isPartnerDone = partnerUid && newCompleted[partnerUid];
+
+        if (isNowFinished && isPartnerDone && partnerUid) {
+          score = computeQuizCompatibilityScore(
+            updatedMyAnswers,
+            newAnswers[partnerUid] || {},
+            quizQuestions.map((q) => q.id)
+          );
         }
+
+        tx.set(gameDocRef, {
+          answers: newAnswers,
+          completed: newCompleted,
+          compatibilityScore: score,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
       });
-      score = Math.round((matchCount / quizQuestions.length) * 100);
-    }
 
-    await setDoc(gameDocRef, {
-      answers: newAnswers,
-      completed: newCompleted,
-      compatibilityScore: score,
-      updatedAt: serverTimestamp(),
-    });
-
-    if (!isNowFinished) {
-      setCurrentQIndex((prev) => Math.min(prev + 1, quizQuestions.length - 1));
+      if (!finishedNow) {
+        setCurrentQIndex((prev) => Math.min(prev + 1, quizQuestions.length - 1));
+      }
+    } catch (err) {
+      console.error("CompatibilityQuiz handleSelectOption error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not save answer, try again");
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   const handleRestartQuiz = async () => {
-    if (!couple?.id) return;
-    const gameDocRef = doc(db, "couples", couple.id, "games", "compatibilityQuiz");
-    await setDoc(gameDocRef, {
-      answers: {},
-      completed: {},
-      compatibilityScore: null,
-      updatedAt: serverTimestamp(),
-    });
-    setCurrentQIndex(0);
+    if (!coupleId || !gameState || isSubmitting) return;
+
+    const expectedVersion = gameState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "compatibilityQuiz");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as CompatibilityQuizState;
+
+        // Idempotent guard if both players tap Retake Quiz at the same time.
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(gameDocRef, {
+          answers: {},
+          completed: {},
+          compatibilityScore: null,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+      setCurrentQIndex(0);
+    } catch (err) {
+      console.error("CompatibilityQuiz handleRestartQuiz error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not restart quiz, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -176,7 +226,8 @@ export default function CompatibilityQuizPage() {
 
             <button
               onClick={handleRestartQuiz}
-              className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3 px-6 font-bold"
+              disabled={isSubmitting}
+              className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3 px-6 font-bold disabled:opacity-50"
             >
               <RefreshCw className="w-4 h-4" />
               <span>Retake Quiz</span>
@@ -229,7 +280,8 @@ export default function CompatibilityQuizPage() {
                   <button
                     key={optIdx}
                     onClick={() => handleSelectOption(q.id, optIdx)}
-                    className={`w-full p-4 rounded-2xl border text-left text-xs md:text-sm font-semibold transition-all ${
+                    disabled={isSubmitting}
+                    className={`w-full p-4 rounded-2xl border text-left text-xs md:text-sm font-semibold transition-all disabled:opacity-70 ${
                       isSelected
                         ? "bg-gradient-to-r from-rose-600 to-wine-700 border-rose-400 text-white shadow-glow"
                         : "bg-wine-950/60 border-rose-500/20 text-rose-100 hover:border-rose-400/40 hover:bg-wine-900/60"
@@ -240,6 +292,12 @@ export default function CompatibilityQuizPage() {
                 );
               })}
             </div>
+
+            {errorMsg && (
+              <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200 text-center">
+                {errorMsg}
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -1,45 +1,52 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import thisOrThatPrompts from "@/data/thisOrThat.json";
 import { ThisOrThatState } from "@/lib/gameSchemas";
+import { isOfflineOrNetworkError, OFFLINE_MOVE_ERROR, subscribeToGameDoc } from "@/lib/gameFirestore";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { Heart, Sparkles, CheckCircle2, RefreshCw, ArrowLeft } from "lucide-react";
 import Link from "next/link";
 
+// Note: Trust-based model — picks are stored in the shared couple game doc rather than private per-player subdocuments.
 export default function ThisOrThatPage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
   const [gameState, setGameState] = useState<ThisOrThatState | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const versionRef = useRef<number>(0);
 
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
+  const coupleId = couple?.id;
 
   useEffect(() => {
-    if (!couple?.id) return;
+    if (!coupleId) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "thisOrThat");
-    const unsubscribe = onSnapshot(gameDocRef, (snap) => {
-      if (snap.exists()) {
-        setGameState(snap.data() as ThisOrThatState);
-      } else {
-        // Initialize state
-        const initialState: ThisOrThatState = {
-          promptIndex: 0,
-          picks: {},
-          revealed: false,
-          scoreMatches: 0,
-          totalPlayed: 0,
-        };
-        setDoc(gameDocRef, { ...initialState, updatedAt: serverTimestamp() });
-        setGameState(initialState);
-      }
-    });
+    const gameDocRef = doc(db, "couples", coupleId, "games", "thisOrThat");
+    const unsubscribe = subscribeToGameDoc<ThisOrThatState>(
+      gameDocRef,
+      versionRef,
+      () => ({
+        promptIndex: 0,
+        picks: {},
+        revealed: false,
+        scoreMatches: 0,
+        totalPlayed: 0,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setGameState(data);
+      },
+      setErrorMsg
+    );
 
     return () => unsubscribe();
-  }, [couple]);
+  }, [coupleId]);
 
   const prompt = gameState ? thisOrThatPrompts[gameState.promptIndex % thisOrThatPrompts.length] : thisOrThatPrompts[0];
   const myPick = user?.uid && gameState?.picks ? gameState.picks[user.uid] : null;
@@ -51,44 +58,84 @@ export default function ThisOrThatPage() {
   const isMatch = bothPicked && myPick === partnerPick;
 
   const handlePick = async (option: "optionA" | "optionB") => {
-    if (!couple?.id || !user?.uid || !gameState || myPick) return;
+    if (!coupleId || !user?.uid || !gameState || myPick || isSubmitting) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "thisOrThat");
-    const newPicks = { ...gameState.picks, [user.uid]: option };
-    const willBothBePicked = Object.keys(newPicks).length >= 2;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "thisOrThat");
 
-    let newMatches = gameState.scoreMatches;
-    let newTotal = gameState.totalPlayed;
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as ThisOrThatState;
 
-    if (willBothBePicked) {
-      newTotal += 1;
-      const pickValues = Object.values(newPicks);
-      if (pickValues[0] === pickValues[1]) {
-        newMatches += 1;
-      }
+        if (data.picks?.[user.uid]) return;
+
+        const newPicks = { ...(data.picks || {}), [user.uid]: option };
+        const willBothBePicked = Object.keys(newPicks).length >= 2;
+
+        let newMatches = data.scoreMatches || 0;
+        let newTotal = data.totalPlayed || 0;
+
+        if (willBothBePicked && !data.revealed) {
+          newTotal += 1;
+          const pickValues = Object.values(newPicks);
+          if (pickValues[0] === pickValues[1]) {
+            newMatches += 1;
+          }
+        }
+
+        tx.set(gameDocRef, {
+          ...data,
+          picks: newPicks,
+          revealed: willBothBePicked,
+          scoreMatches: newMatches,
+          totalPlayed: newTotal,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("ThisOrThat handlePick error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not save pick, try again");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    await setDoc(gameDocRef, {
-      ...gameState,
-      picks: newPicks,
-      revealed: willBothBePicked,
-      scoreMatches: newMatches,
-      totalPlayed: newTotal,
-      updatedAt: serverTimestamp(),
-    });
   };
 
   const handleNextPrompt = async () => {
-    if (!couple?.id || !gameState) return;
-    const gameDocRef = doc(db, "couples", couple.id, "games", "thisOrThat");
+    if (!coupleId || !gameState || isSubmitting) return;
 
-    await setDoc(gameDocRef, {
-      ...gameState,
-      promptIndex: (gameState.promptIndex + 1) % thisOrThatPrompts.length,
-      picks: {},
-      revealed: false,
-      updatedAt: serverTimestamp(),
-    });
+    const expectedVersion = gameState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "thisOrThat");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as ThisOrThatState;
+
+        // Idempotent guard: if partner already advanced the prompt, do not advance twice.
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(gameDocRef, {
+          ...data,
+          promptIndex: (data.promptIndex + 1) % thisOrThatPrompts.length,
+          picks: {},
+          revealed: false,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("ThisOrThat handleNextPrompt error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not advance prompt, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -131,8 +178,8 @@ export default function ThisOrThatPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <button
               onClick={() => handlePick("optionA")}
-              disabled={Boolean(myPick)}
-              className={`p-6 rounded-3xl border text-base font-bold transition-all ${
+              disabled={Boolean(myPick) || isSubmitting}
+              className={`p-6 rounded-3xl border text-base font-bold transition-all disabled:opacity-70 ${
                 myPick === "optionA"
                   ? "bg-gradient-to-r from-rose-600 to-wine-700 border-rose-400 text-white shadow-glow scale-105"
                   : "bg-wine-950/60 border-rose-500/20 text-rose-100 hover:border-rose-400/50 hover:bg-wine-900/60"
@@ -143,8 +190,8 @@ export default function ThisOrThatPage() {
 
             <button
               onClick={() => handlePick("optionB")}
-              disabled={Boolean(myPick)}
-              className={`p-6 rounded-3xl border text-base font-bold transition-all ${
+              disabled={Boolean(myPick) || isSubmitting}
+              className={`p-6 rounded-3xl border text-base font-bold transition-all disabled:opacity-70 ${
                 myPick === "optionB"
                   ? "bg-gradient-to-r from-rose-600 to-wine-700 border-rose-400 text-white shadow-glow scale-105"
                   : "bg-wine-950/60 border-rose-500/20 text-rose-100 hover:border-rose-400/50 hover:bg-wine-900/60"
@@ -153,6 +200,12 @@ export default function ThisOrThatPage() {
               {prompt.optionB}
             </button>
           </div>
+
+          {errorMsg && (
+            <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200">
+              {errorMsg}
+            </div>
+          )}
 
           {/* Reveal & Status Section */}
           {bothPicked ? (
@@ -181,7 +234,8 @@ export default function ThisOrThatPage() {
 
               <button
                 onClick={handleNextPrompt}
-                className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3 px-6"
+                disabled={isSubmitting}
+                className="moi-button-primary inline-flex items-center space-x-2 text-xs py-3 px-6 disabled:opacity-50"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Next Prompt</span>

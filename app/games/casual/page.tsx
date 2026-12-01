@@ -1,26 +1,31 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import {
   TicTacToeState,
   ConnectFourState,
   SnakesLaddersState,
 } from "@/lib/gameSchemas";
+import {
+  SNAKES_LADDERS_MAP,
+  applyC4Move,
+  applySnakesMove,
+  applyTttMove,
+  getSortedPlayerUids,
+} from "@/lib/gameLogic";
+import {
+  isOfflineOrNetworkError,
+  OFFLINE_MOVE_ERROR,
+  subscribeToGameDoc,
+} from "@/lib/gameFirestore";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { Grid, Heart, Sparkles, RefreshCw, ArrowLeft, Dices } from "lucide-react";
 import Link from "next/link";
 
 type SubGame = "tictactoe" | "connectfour" | "snakesladders";
-
-const SNAKES_LADDERS_MAP: Record<number, number> = {
-  // Ladders (Climb up)
-  4: 14, 9: 31, 20: 38, 28: 84, 40: 59, 51: 67, 63: 81, 71: 91,
-  // Snakes (Slide down)
-  17: 7, 54: 34, 62: 19, 64: 60, 87: 24, 93: 73, 95: 75, 99: 78,
-};
 
 export default function CasualGamesPage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
@@ -30,293 +35,313 @@ export default function CasualGamesPage() {
   const [c4State, setC4State] = useState<ConnectFourState | null>(null);
   const [snakesState, setSnakesState] = useState<SnakesLaddersState | null>(null);
 
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const tttVersionRef = useRef<number>(0);
+  const c4VersionRef = useRef<number>(0);
+  const snakesVersionRef = useRef<number>(0);
+
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
-  const partnerUid = couple?.userIds.find((id) => id !== user?.uid);
+  const coupleId = couple?.id;
+  const userUid = user?.uid;
+  const partnerUid = couple?.userIds.find((id) => id !== userUid);
 
   // Deterministic Player 1 & Player 2 sorting across both clients
-  const sortedUids = couple?.userIds ? [...couple.userIds].sort() : [];
-  const player1Uid = sortedUids[0] || user?.uid || "";
-  const player2Uid = sortedUids[1] || partnerUid || "";
+  const { player1Uid, player2Uid } = getSortedPlayerUids(couple?.userIds, userUid, partnerUid);
 
-  const player1Name = user?.uid === player1Uid ? myName : partnerName;
-  const player2Name = user?.uid === player2Uid ? myName : partnerName;
+  const player1Name = userUid === player1Uid ? myName : partnerName;
+  const player2Name = userUid === player2Uid ? myName : partnerName;
 
-  // Subscribe to Tic Tac Toe State with Auto-Healing
+  // Subscribe to Tic Tac Toe State
   useEffect(() => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "ticTacToe");
-    return onSnapshot(
+    if (!coupleId || !userUid || !player1Uid || !player2Uid) return;
+    const ref = doc(db, "couples", coupleId, "games", "ticTacToe");
+    return subscribeToGameDoc<TicTacToeState>(
       ref,
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as TicTacToeState;
-          if (data.currentTurnUid !== player1Uid && data.currentTurnUid !== player2Uid) {
-            data.currentTurnUid = player1Uid;
-            setDoc(ref, { ...data, currentTurnUid: player1Uid, updatedAt: serverTimestamp() }).catch(() => {});
-          }
-          setTttState(data);
-        } else {
-          const init: TicTacToeState = {
-            board: Array(9).fill(null),
-            currentTurnUid: player1Uid,
-            winner: null,
-            scores: { [player1Uid]: 0, [player2Uid]: 0 },
-          };
-          setDoc(ref, { ...init, updatedAt: serverTimestamp() }).catch((err) => console.error(err));
-          setTttState(init);
-        }
+      tttVersionRef,
+      () => ({
+        board: Array(9).fill(null),
+        currentTurnUid: player1Uid,
+        winner: null,
+        scores: { [player1Uid]: 0, [player2Uid]: 0 },
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setTttState(data);
       },
-      (err) => console.error("TicTacToe onSnapshot error:", err)
+      setErrorMsg
     );
-  }, [couple, user, player1Uid, player2Uid]);
+  }, [coupleId, userUid, player1Uid, player2Uid]);
 
-  // Subscribe to Connect Four State with Flat Matrix Auto-Healing
+  // Subscribe to Connect Four State
   useEffect(() => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "connectFour");
-    return onSnapshot(
+    if (!coupleId || !userUid || !player1Uid || !player2Uid) return;
+    const ref = doc(db, "couples", coupleId, "games", "connectFour");
+    return subscribeToGameDoc<ConnectFourState>(
       ref,
-      (snap) => {
-        if (snap.exists()) {
-          const raw = snap.data();
-          let data = raw as ConnectFourState;
-
-          // Migrate 2D array to flat 42 array if needed
-          if (!Array.isArray(data.grid) || data.grid.length !== 42) {
-            data.grid = Array(42).fill(null);
-          }
-
-          if (data.currentTurnUid !== player1Uid && data.currentTurnUid !== player2Uid) {
-            data.currentTurnUid = player1Uid;
-            setDoc(ref, { ...data, currentTurnUid: player1Uid, updatedAt: serverTimestamp() }).catch(() => {});
-          }
-          setC4State(data);
-        } else {
-          const init: ConnectFourState = {
-            grid: Array(42).fill(null),
-            currentTurnUid: player1Uid,
-            winner: null,
-            scores: { [player1Uid]: 0, [player2Uid]: 0 },
-          };
-          setDoc(ref, { ...init, updatedAt: serverTimestamp() }).catch((err) => console.error(err));
-          setC4State(init);
-        }
+      c4VersionRef,
+      () => ({
+        grid: Array(42).fill(null),
+        currentTurnUid: player1Uid,
+        winner: null,
+        scores: { [player1Uid]: 0, [player2Uid]: 0 },
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setC4State({
+          ...data,
+          grid: Array.isArray(data.grid) && data.grid.length === 42 ? data.grid : Array(42).fill(null),
+        });
       },
-      (err) => console.error("ConnectFour onSnapshot error:", err)
+      setErrorMsg
     );
-  }, [couple, user, player1Uid, player2Uid]);
+  }, [coupleId, userUid, player1Uid, player2Uid]);
 
-  // Subscribe to Snakes & Ladders State with Auto-Healing
+  // Subscribe to Snakes & Ladders State
   useEffect(() => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "snakesLadders");
-    return onSnapshot(
+    if (!coupleId || !userUid || !player1Uid || !player2Uid) return;
+    const ref = doc(db, "couples", coupleId, "games", "snakesLadders");
+    return subscribeToGameDoc<SnakesLaddersState>(
       ref,
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data() as SnakesLaddersState;
-          if (data.currentTurnUid !== player1Uid && data.currentTurnUid !== player2Uid) {
-            data.currentTurnUid = player1Uid;
-            setDoc(ref, { ...data, currentTurnUid: player1Uid, updatedAt: serverTimestamp() }).catch(() => {});
-          }
-          setSnakesState(data);
-        } else {
-          const init: SnakesLaddersState = {
-            positions: { [player1Uid]: 1, [player2Uid]: 1 },
-            currentTurnUid: player1Uid,
-            lastDiceRoll: null,
-            winner: null,
-          };
-          setDoc(ref, { ...init, updatedAt: serverTimestamp() }).catch((err) => console.error(err));
-          setSnakesState(init);
-        }
+      snakesVersionRef,
+      () => ({
+        positions: { [player1Uid]: 1, [player2Uid]: 1 },
+        currentTurnUid: player1Uid,
+        lastDiceRoll: null,
+        winner: null,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setSnakesState(data);
       },
-      (err) => console.error("SnakesLadders onSnapshot error:", err)
+      setErrorMsg
     );
-  }, [couple, user, player1Uid, player2Uid]);
+  }, [coupleId, userUid, player1Uid, player2Uid]);
 
   // --- TIC TAC TOE LOGIC ---
   const handleTttCellClick = async (cellIdx: number) => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid || !tttState || tttState.winner || tttState.board[cellIdx]) return;
-    if (tttState.currentTurnUid !== user.uid) return;
+    if (!coupleId || !userUid || !player1Uid || !player2Uid || !tttState || tttState.winner || tttState.board[cellIdx] || isSubmitting) return;
+    if (tttState.currentTurnUid !== userUid) return;
 
-    const newBoard = [...tttState.board];
-    newBoard[cellIdx] = user.uid;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "ticTacToe");
 
-    const winner = checkTttWinner(newBoard, player1Uid, player2Uid);
-    const nextTurn = winner ? tttState.currentTurnUid : (user.uid === player1Uid ? player2Uid : player1Uid);
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as TicTacToeState;
 
-    const newScores = { ...(tttState.scores || {}) };
-    if (winner && winner !== "draw") {
-      newScores[winner] = (newScores[winner] || 0) + 1;
+        if (data.winner || data.currentTurnUid !== userUid) return;
+
+        const move = applyTttMove(data.board, cellIdx, userUid, player1Uid, player2Uid);
+        if (!move) return;
+
+        const newScores = { ...(data.scores || {}) };
+        if (move.winner && move.winner !== "draw") {
+          newScores[move.winner] = (newScores[move.winner] || 0) + 1;
+        }
+
+        tx.set(ref, {
+          board: move.board,
+          currentTurnUid: move.nextTurnUid,
+          winner: move.winner,
+          scores: newScores,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("TicTacToe handleTttCellClick error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not make move, try again");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    const ref = doc(db, "couples", couple.id, "games", "ticTacToe");
-    await setDoc(ref, {
-      board: newBoard,
-      currentTurnUid: nextTurn,
-      winner: winner,
-      scores: newScores,
-      updatedAt: serverTimestamp(),
-    });
-  };
-
-  const checkTttWinner = (board: (string | null)[], p1Uid: string, p2Uid: string): string | null => {
-    const lines = [
-      [0, 1, 2], [3, 4, 5], [6, 7, 8],
-      [0, 3, 6], [1, 4, 7], [2, 5, 8],
-      [0, 4, 8], [2, 4, 6]
-    ];
-    for (const [a, b, c] of lines) {
-      if (board[a] && board[a] === board[b] && board[a] === board[c]) {
-        return board[a];
-      }
-    }
-    if (board.every((cell) => cell !== null)) return "draw";
-    return null;
   };
 
   const handleResetTtt = async () => {
-    if (!couple?.id || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "ticTacToe");
-    await setDoc(ref, {
-      board: Array(9).fill(null),
-      currentTurnUid: player1Uid,
-      winner: null,
-      scores: tttState?.scores || { [player1Uid]: 0, [player2Uid]: 0 },
-      updatedAt: serverTimestamp(),
-    });
+    if (!coupleId || !player1Uid || !player2Uid || !tttState || isSubmitting) return;
+
+    const expectedVersion = tttState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "ticTacToe");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as TicTacToeState;
+
+        // Idempotent guard if both players tap Reset/Play Again at once.
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(ref, {
+          board: Array(9).fill(null),
+          currentTurnUid: player1Uid,
+          winner: null,
+          scores: data.scores || { [player1Uid]: 0, [player2Uid]: 0 },
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("TicTacToe handleResetTtt error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not reset game, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // --- CONNECT FOUR LOGIC (Flat 42-Element Matrix) ---
   const handleC4ColumnClick = async (colIdx: number) => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid || !c4State || c4State.winner) return;
-    if (c4State.currentTurnUid !== user.uid) return;
+    if (!coupleId || !userUid || !player1Uid || !player2Uid || !c4State || c4State.winner || isSubmitting) return;
+    if (c4State.currentTurnUid !== userUid) return;
 
-    const currentBoard = (Array.isArray(c4State.grid) && c4State.grid.length === 42)
-      ? [...c4State.grid]
-      : Array(42).fill(null);
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "connectFour");
 
-    // Search from bottom row (5) up to top row (0) for an empty cell in column colIdx
-    let targetIdx = -1;
-    for (let r = 5; r >= 0; r--) {
-      const idx = r * 7 + colIdx;
-      if (!currentBoard[idx]) {
-        targetIdx = idx;
-        break;
-      }
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as ConnectFourState;
+
+        if (data.winner || data.currentTurnUid !== userUid) return;
+
+        const move = applyC4Move(data.grid, colIdx, userUid, player1Uid, player2Uid);
+        if (!move) return;
+
+        const newScores = { ...(data.scores || {}) };
+        if (move.winner && move.winner !== "draw") {
+          newScores[move.winner] = (newScores[move.winner] || 0) + 1;
+        }
+
+        tx.set(ref, {
+          grid: move.grid,
+          currentTurnUid: move.nextTurnUid,
+          winner: move.winner,
+          scores: newScores,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("ConnectFour handleC4ColumnClick error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not drop disc, try again");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    if (targetIdx === -1) return; // Column full
-
-    const newBoard = [...currentBoard];
-    newBoard[targetIdx] = user.uid;
-
-    const winner = checkC4Winner(newBoard, user.uid);
-    const nextTurn = winner ? c4State.currentTurnUid : (user.uid === player1Uid ? player2Uid : player1Uid);
-
-    const newScores = { ...(c4State.scores || {}) };
-    if (winner && winner !== "draw") {
-      newScores[winner] = (newScores[winner] || 0) + 1;
-    }
-
-    const ref = doc(db, "couples", couple.id, "games", "connectFour");
-    await setDoc(ref, {
-      grid: newBoard,
-      currentTurnUid: nextTurn,
-      winner: winner,
-      scores: newScores,
-      updatedAt: serverTimestamp(),
-    });
-  };
-
-  const checkC4Winner = (board: (string | null)[], uid: string): string | null => {
-    for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 7; c++) {
-        const idx = r * 7 + c;
-        const val = board[idx];
-        if (!val) continue;
-
-        // Horizontal (right)
-        if (c + 3 < 7) {
-          if (val === board[r * 7 + c + 1] && val === board[r * 7 + c + 2] && val === board[r * 7 + c + 3]) {
-            return val;
-          }
-        }
-        // Vertical (down)
-        if (r + 3 < 6) {
-          if (val === board[(r + 1) * 7 + c] && val === board[(r + 2) * 7 + c] && val === board[(r + 3) * 7 + c]) {
-            return val;
-          }
-        }
-        // Diagonal Down-Right
-        if (r + 3 < 6 && c + 3 < 7) {
-          if (val === board[(r + 1) * 7 + c + 1] && val === board[(r + 2) * 7 + c + 2] && val === board[(r + 3) * 7 + c + 3]) {
-            return val;
-          }
-        }
-        // Diagonal Up-Right
-        if (r - 3 >= 0 && c + 3 < 7) {
-          if (val === board[(r - 1) * 7 + c + 1] && val === board[(r - 2) * 7 + c + 2] && val === board[(r - 3) * 7 + c + 3]) {
-            return val;
-          }
-        }
-      }
-    }
-
-    if (board.every((cell) => cell !== null && cell !== undefined)) return "draw";
-    return null;
   };
 
   const handleResetC4 = async () => {
-    if (!couple?.id || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "connectFour");
-    await setDoc(ref, {
-      grid: Array(42).fill(null),
-      currentTurnUid: player1Uid,
-      winner: null,
-      scores: c4State?.scores || { [player1Uid]: 0, [player2Uid]: 0 },
-      updatedAt: serverTimestamp(),
-    });
+    if (!coupleId || !player1Uid || !player2Uid || !c4State || isSubmitting) return;
+
+    const expectedVersion = c4State.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "connectFour");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as ConnectFourState;
+
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(ref, {
+          grid: Array(42).fill(null),
+          currentTurnUid: player1Uid,
+          winner: null,
+          scores: data.scores || { [player1Uid]: 0, [player2Uid]: 0 },
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("ConnectFour handleResetC4 error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not reset board, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // --- SNAKES & LADDERS LOGIC ---
   const handleRollDice = async () => {
-    if (!couple?.id || !user?.uid || !player1Uid || !player2Uid || !snakesState || snakesState.winner) return;
-    if (snakesState.currentTurnUid !== user.uid) return;
+    if (!coupleId || !userUid || !player1Uid || !player2Uid || !snakesState || snakesState.winner || isSubmitting) return;
+    if (snakesState.currentTurnUid !== userUid) return;
 
-    const roll = Math.floor(Math.random() * 6) + 1;
-    let newPos = (snakesState.positions[user.uid] || 1) + roll;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "snakesLadders");
 
-    if (newPos > 100) newPos = snakesState.positions[user.uid]; // Must land exactly on 100
-    if (SNAKES_LADDERS_MAP[newPos]) {
-      newPos = SNAKES_LADDERS_MAP[newPos]; // Snake or ladder jump!
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as SnakesLaddersState;
+
+        if (data.winner || data.currentTurnUid !== userUid) return;
+
+        const roll = Math.floor(Math.random() * 6) + 1;
+        const move = applySnakesMove(data.positions || {}, userUid, roll, player1Uid, player2Uid);
+
+        tx.set(ref, {
+          positions: move.positions,
+          currentTurnUid: move.nextTurnUid,
+          lastDiceRoll: roll,
+          winner: move.winner,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("SnakesLadders handleRollDice error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not roll dice, try again");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    const winner = newPos === 100 ? user.uid : null;
-    const nextTurn = winner ? snakesState.currentTurnUid : (user.uid === player1Uid ? player2Uid : player1Uid);
-
-    const ref = doc(db, "couples", couple.id, "games", "snakesLadders");
-    await setDoc(ref, {
-      positions: { ...snakesState.positions, [user.uid]: newPos },
-      currentTurnUid: nextTurn,
-      lastDiceRoll: roll,
-      winner,
-      updatedAt: serverTimestamp(),
-    });
   };
 
   const handleResetSnakes = async () => {
-    if (!couple?.id || !player1Uid || !player2Uid) return;
-    const ref = doc(db, "couples", couple.id, "games", "snakesLadders");
-    await setDoc(ref, {
-      positions: { [player1Uid]: 1, [player2Uid]: 1 },
-      currentTurnUid: player1Uid,
-      lastDiceRoll: null,
-      winner: null,
-      updatedAt: serverTimestamp(),
-    });
+    if (!coupleId || !player1Uid || !player2Uid || !snakesState || isSubmitting) return;
+
+    const expectedVersion = snakesState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const ref = doc(db, "couples", coupleId, "games", "snakesLadders");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as SnakesLaddersState;
+
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(ref, {
+          positions: { [player1Uid]: 1, [player2Uid]: 1 },
+          currentTurnUid: player1Uid,
+          lastDiceRoll: null,
+          winner: null,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("SnakesLadders handleResetSnakes error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not reset game, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -388,6 +413,12 @@ export default function CasualGamesPage() {
           </button>
         </div>
 
+        {errorMsg && (
+          <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200 text-center">
+            {errorMsg}
+          </div>
+        )}
+
         {/* 1. TIC TAC TOE */}
         {activeTab === "tictactoe" && (
           <div className="moi-card p-8 text-center space-y-6 max-w-lg mx-auto bg-wine-950/90 border border-rose-500/30 shadow-2xl">
@@ -408,7 +439,7 @@ export default function CasualGamesPage() {
             {tttState?.winner ? (
               <div className="p-4 rounded-2xl bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-extrabold text-sm space-y-2">
                 <p>{tttState.winner === "draw" ? "It's a Draw!" : `${tttState.winner === player1Uid ? player1Name : player2Name} Wins! 🎉`}</p>
-                <button onClick={handleResetTtt} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow">Play Again</button>
+                <button onClick={handleResetTtt} disabled={isSubmitting} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow disabled:opacity-50">Play Again</button>
               </div>
             ) : null}
 
@@ -420,6 +451,7 @@ export default function CasualGamesPage() {
                   <button
                     key={idx}
                     type="button"
+                    disabled={isSubmitting || Boolean(tttState?.winner) || Boolean(cell) || !isMyTttTurn}
                     onClick={() => handleTttCellClick(idx)}
                     className={`w-full h-full border rounded-2xl flex items-center justify-center text-3xl font-bold transition-all ${
                       isP1
@@ -437,7 +469,7 @@ export default function CasualGamesPage() {
               })}
             </div>
 
-            <button onClick={handleResetTtt} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors">Reset Game</button>
+            <button onClick={handleResetTtt} disabled={isSubmitting} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors disabled:opacity-50">Reset Game</button>
           </div>
         )}
 
@@ -468,8 +500,12 @@ export default function CasualGamesPage() {
 
             {c4State?.winner && (
               <div className="p-4 rounded-2xl bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-extrabold text-sm space-y-2">
-                <p>{`${c4State.winner === player1Uid ? player1Name : player2Name} Wins Connect Four! 🎉`}</p>
-                <button onClick={handleResetC4} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow">Play Again</button>
+                <p>
+                  {c4State.winner === "draw"
+                    ? "It's a Draw!"
+                    : `${c4State.winner === player1Uid ? player1Name : player2Name} Wins Connect Four! 🎉`}
+                </p>
+                <button onClick={handleResetC4} disabled={isSubmitting} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow disabled:opacity-50">Play Again</button>
               </div>
             )}
 
@@ -478,9 +514,10 @@ export default function CasualGamesPage() {
                 <button
                   key={colIdx}
                   type="button"
+                  disabled={isSubmitting || Boolean(c4State?.winner) || !isMyC4Turn}
                   onClick={() => handleC4ColumnClick(colIdx)}
                   className={`flex flex-col space-y-2 p-1.5 rounded-2xl transition-all ${
-                    isMyC4Turn && !c4State?.winner
+                    isMyC4Turn && !c4State?.winner && !isSubmitting
                       ? "hover:bg-rose-500/20 cursor-pointer active:scale-95"
                       : "cursor-not-allowed opacity-90"
                   }`}
@@ -510,7 +547,7 @@ export default function CasualGamesPage() {
               ))}
             </div>
 
-            <button onClick={handleResetC4} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors">Reset Board</button>
+            <button onClick={handleResetC4} disabled={isSubmitting} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors disabled:opacity-50">Reset Board</button>
           </div>
         )}
 
@@ -534,7 +571,7 @@ export default function CasualGamesPage() {
             {snakesState?.winner && (
               <div className="p-4 rounded-2xl bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-extrabold text-sm space-y-2">
                 <p>{`${snakesState.winner === player1Uid ? player1Name : player2Name} Reached 100 First & Wins! 🎉`}</p>
-                <button onClick={handleResetSnakes} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow">Play Again</button>
+                <button onClick={handleResetSnakes} disabled={isSubmitting} className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-glow disabled:opacity-50">Play Again</button>
               </div>
             )}
 
@@ -548,7 +585,7 @@ export default function CasualGamesPage() {
 
               <button
                 onClick={handleRollDice}
-                disabled={!isMySnakesTurn || Boolean(snakesState?.winner)}
+                disabled={!isMySnakesTurn || Boolean(snakesState?.winner) || isSubmitting}
                 className="moi-button-primary inline-flex items-center space-x-2 py-3 px-6 text-xs font-bold disabled:opacity-50"
               >
                 <Dices className="w-4 h-4" />
@@ -587,7 +624,7 @@ export default function CasualGamesPage() {
               })}
             </div>
 
-            <button onClick={handleResetSnakes} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors">Reset Game</button>
+            <button onClick={handleResetSnakes} disabled={isSubmitting} className="text-xs text-rose-400 underline font-semibold hover:text-white transition-colors disabled:opacity-50">Reset Game</button>
           </div>
         )}
       </div>

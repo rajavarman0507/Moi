@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
-import { doc, onSnapshot, setDoc, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
 import statementsData from "@/data/neverHaveIEver.json";
 import { NeverHaveIEverState } from "@/lib/gameSchemas";
+import { isOfflineOrNetworkError, OFFLINE_MOVE_ERROR, subscribeToGameDoc } from "@/lib/gameFirestore";
 import WaitingForPartner from "@/components/WaitingForPartner";
 import { PartyPopper, Sparkles, RefreshCw, ArrowLeft, Hand } from "lucide-react";
 import Link from "next/link";
@@ -13,68 +14,120 @@ import Link from "next/link";
 export default function NeverHaveIEverPage() {
   const { user, couple, userProfile, partnerProfile, loading } = useAuth();
   const [gameState, setGameState] = useState<NeverHaveIEverState | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const versionRef = useRef<number>(0);
 
   const myName = userProfile?.displayName || userProfile?.email?.split("@")[0] || "You";
   const partnerName = partnerProfile?.displayName || partnerProfile?.email?.split("@")[0] || "Partner";
-  const partnerUid = couple?.userIds.find((id) => id !== user?.uid);
+  const coupleId = couple?.id;
+  const userUid = user?.uid;
+  const partnerUid = couple?.userIds.find((id) => id !== userUid);
 
   useEffect(() => {
-    if (!couple?.id || !user?.uid) return;
+    if (!coupleId || !userUid) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "neverHaveIEver");
-    const unsubscribe = onSnapshot(gameDocRef, (snap) => {
-      if (snap.exists()) {
-        setGameState(snap.data() as NeverHaveIEverState);
-      } else {
-        const initialState: NeverHaveIEverState = {
-          statementIndex: 0,
-          raisedHands: {},
-          bothRaisedCount: 0,
-        };
-        setDoc(gameDocRef, { ...initialState, updatedAt: serverTimestamp() });
-        setGameState(initialState);
-      }
-    });
+    const gameDocRef = doc(db, "couples", coupleId, "games", "neverHaveIEver");
+    const unsubscribe = subscribeToGameDoc<NeverHaveIEverState>(
+      gameDocRef,
+      versionRef,
+      () => ({
+        statementIndex: 0,
+        raisedHands: {},
+        bothRaisedCount: 0,
+        bothRaisedRecorded: false,
+        version: 1,
+      }),
+      (data) => {
+        setErrorMsg(null);
+        setGameState(data);
+      },
+      setErrorMsg
+    );
 
     return () => unsubscribe();
-  }, [couple, user]);
+  }, [coupleId, userUid]);
 
   const statement = gameState ? statementsData[gameState.statementIndex % statementsData.length] : statementsData[0];
-  const myRaised = user?.uid && gameState?.raisedHands ? Boolean(gameState.raisedHands[user.uid]) : false;
+  const myRaised = userUid && gameState?.raisedHands ? Boolean(gameState.raisedHands[userUid]) : false;
   const partnerRaised = partnerUid && gameState?.raisedHands ? Boolean(gameState.raisedHands[partnerUid]) : false;
   const bothRaised = myRaised && partnerRaised;
 
   const handleToggleRaise = async () => {
-    if (!couple?.id || !user?.uid || !gameState) return;
+    if (!coupleId || !userUid || !gameState || isSubmitting) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "neverHaveIEver");
-    const updatedRaised = { ...gameState.raisedHands, [user.uid]: !myRaised };
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "neverHaveIEver");
 
-    const willBothBeRaised = partnerUid ? Boolean(updatedRaised[user.uid] && updatedRaised[partnerUid]) : false;
-    let newBothCount = gameState.bothRaisedCount;
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as NeverHaveIEverState;
 
-    if (willBothBeRaised && !bothRaised) {
-      newBothCount += 1;
+        const currentMyRaised = Boolean(data.raisedHands?.[userUid]);
+        const updatedRaised = { ...(data.raisedHands || {}), [userUid]: !currentMyRaised };
+        const willBothBeRaised = partnerUid ? Boolean(updatedRaised[userUid] && updatedRaised[partnerUid]) : false;
+
+        let newBothCount = data.bothRaisedCount || 0;
+        let recorded = Boolean(data.bothRaisedRecorded);
+
+        // Count each statement at most once even if a player toggles their hand.
+        if (willBothBeRaised && !recorded) {
+          newBothCount += 1;
+          recorded = true;
+        }
+
+        tx.set(gameDocRef, {
+          ...data,
+          raisedHands: updatedRaised,
+          bothRaisedCount: newBothCount,
+          bothRaisedRecorded: recorded,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("NeverHaveIEver handleToggleRaise error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not update hand, try again");
+    } finally {
+      setIsSubmitting(false);
     }
-
-    await setDoc(gameDocRef, {
-      ...gameState,
-      raisedHands: updatedRaised,
-      bothRaisedCount: newBothCount,
-      updatedAt: serverTimestamp(),
-    });
   };
 
   const handleNextStatement = async () => {
-    if (!couple?.id || !gameState) return;
+    if (!coupleId || !gameState || isSubmitting) return;
 
-    const gameDocRef = doc(db, "couples", couple.id, "games", "neverHaveIEver");
-    await setDoc(gameDocRef, {
-      ...gameState,
-      statementIndex: (gameState.statementIndex + 1) % statementsData.length,
-      raisedHands: {},
-      updatedAt: serverTimestamp(),
-    });
+    const expectedVersion = gameState.version ?? 0;
+    setIsSubmitting(true);
+    setErrorMsg(null);
+    const gameDocRef = doc(db, "couples", coupleId, "games", "neverHaveIEver");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(gameDocRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as NeverHaveIEverState;
+
+        // Idempotent guard if both players tap Flip Next Card simultaneously.
+        if ((data.version ?? 0) !== expectedVersion) return;
+
+        tx.set(gameDocRef, {
+          ...data,
+          statementIndex: (data.statementIndex + 1) % statementsData.length,
+          raisedHands: {},
+          bothRaisedRecorded: false,
+          version: (data.version ?? 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      console.error("NeverHaveIEver handleNextStatement error:", err);
+      setErrorMsg(isOfflineOrNetworkError(err) ? OFFLINE_MOVE_ERROR : "Could not flip card, try again");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   if (loading || !user || !couple) {
@@ -132,11 +185,18 @@ export default function NeverHaveIEverPage() {
             </div>
           )}
 
+          {errorMsg && (
+            <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-400/40 text-xs font-semibold text-rose-200">
+              {errorMsg}
+            </div>
+          )}
+
           {/* Action Buttons */}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4 pt-4">
             <button
               onClick={handleToggleRaise}
-              className={`w-full sm:w-auto px-6 py-3.5 rounded-2xl text-xs font-extrabold transition-all ${
+              disabled={isSubmitting}
+              className={`w-full sm:w-auto px-6 py-3.5 rounded-2xl text-xs font-extrabold transition-all disabled:opacity-50 ${
                 myRaised
                   ? "bg-amber-500 text-black shadow-glow"
                   : "moi-button-primary"
@@ -148,7 +208,8 @@ export default function NeverHaveIEverPage() {
 
             <button
               onClick={handleNextStatement}
-              className="w-full sm:w-auto px-6 py-3.5 rounded-2xl moi-button-secondary text-xs font-bold flex items-center justify-center space-x-2"
+              disabled={isSubmitting}
+              className="w-full sm:w-auto px-6 py-3.5 rounded-2xl moi-button-secondary text-xs font-bold flex items-center justify-center space-x-2 disabled:opacity-50"
             >
               <RefreshCw className="w-4 h-4" />
               <span>Flip Next Card</span>

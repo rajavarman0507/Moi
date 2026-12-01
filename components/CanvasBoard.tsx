@@ -16,11 +16,12 @@ interface StrokePoint {
 interface CanvasBoardProps {
   coupleId: string;
   isDrawer: boolean;
+  wordIndex: number;
 }
 
 const COLORS = ["#FB7185", "#FDE047", "#60A5FA", "#34D399", "#A78BFA", "#FFFFFF", "#000000"];
 
-export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
+export default function CanvasBoard({ coupleId, isDrawer, wordIndex }: CanvasBoardProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [color, setColor] = useState<string>("#FB7185");
   const [lineWidth, setLineWidth] = useState<number>(5);
@@ -28,8 +29,16 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
 
   const localPointsRef = useRef<StrokePoint[]>([]);
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const activeRoundRef = useRef<number>(wordIndex);
 
   const strokesDocRef = doc(db, "couples", coupleId, "sketchStrokes", "current");
+
+  const clearPendingSave = () => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+  };
 
   // Render points on canvas
   const renderAllPoints = (points: StrokePoint[]) => {
@@ -66,6 +75,19 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
     });
   };
 
+  // Clear pending throttled saves and reset local strokes when round or drawer role changes.
+  useEffect(() => {
+    activeRoundRef.current = wordIndex;
+    clearPendingSave();
+    setIsDrawing(false);
+    localPointsRef.current = [];
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, [wordIndex, isDrawer]);
+
   // Subscribe to Firestore stroke document in real-time for both partners
   useEffect(() => {
     if (!coupleId) return;
@@ -73,6 +95,9 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
     const unsubscribe = onSnapshot(strokesDocRef, (snap) => {
       if (snap.exists()) {
         const data = snap.data();
+        if (data.wordIndex !== undefined && data.wordIndex !== activeRoundRef.current) {
+          return;
+        }
         const points: StrokePoint[] = data.points || [];
         localPointsRef.current = points;
         renderAllPoints(points);
@@ -88,7 +113,7 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
 
     return () => {
       unsubscribe();
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+      clearPendingSave();
     };
   }, [coupleId]);
 
@@ -120,7 +145,7 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
     const updated = [...localPointsRef.current, newPt];
     localPointsRef.current = updated;
     renderAllPoints(updated);
-    savePointsToFirestore(updated);
+    savePointsToFirestore(updated, activeRoundRef.current);
   };
 
   const drawMove = (clientX: number, clientY: number) => {
@@ -141,27 +166,31 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
     localPointsRef.current = updated;
     renderAllPoints(updated);
 
-    savePointsThrottled(updated);
+    savePointsThrottled(updated, activeRoundRef.current);
   };
 
   const stopDrawing = () => {
     if (!isDrawer || !isDrawing) return;
     setIsDrawing(false);
-    savePointsToFirestore(localPointsRef.current);
+    clearPendingSave();
+    savePointsToFirestore(localPointsRef.current, activeRoundRef.current);
   };
 
-  const savePointsThrottled = (points: StrokePoint[]) => {
+  const savePointsThrottled = (points: StrokePoint[], roundForWrite: number) => {
     if (saveTimeoutRef.current) return;
     saveTimeoutRef.current = setTimeout(() => {
-      savePointsToFirestore(points);
       saveTimeoutRef.current = null;
+      savePointsToFirestore(points, roundForWrite);
     }, 60);
   };
 
-  const savePointsToFirestore = async (points: StrokePoint[]) => {
+  const savePointsToFirestore = async (points: StrokePoint[], roundForWrite: number) => {
+    // Ignore stale stroke writes from a previous round.
+    if (roundForWrite !== activeRoundRef.current) return;
     try {
       await setDoc(strokesDocRef, {
         points,
+        wordIndex: roundForWrite,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -171,6 +200,7 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
 
   const handleClearCanvas = async () => {
     if (!isDrawer) return; // Only drawer can clear!
+    clearPendingSave();
     localPointsRef.current = [];
     const canvas = canvasRef.current;
     if (canvas) {
@@ -179,6 +209,7 @@ export default function CanvasBoard({ coupleId, isDrawer }: CanvasBoardProps) {
     }
     await setDoc(strokesDocRef, {
       points: [],
+      wordIndex: activeRoundRef.current,
       updatedAt: serverTimestamp(),
     });
   };
